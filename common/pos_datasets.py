@@ -13,7 +13,7 @@ import numpy as np
 from sklearn.model_selection import train_test_split
 
 from common.conllu_util import get_files_conllu, read_pos_conllu_file
-from common.vocab_util import build_akshara_vocabulary
+from common.vocab_util import build_vocabulary
 from common.sanskrit_texts import TEXTS_DIR
 
 INDEX_PAD = -100
@@ -139,7 +139,7 @@ class PosDataloaders():
         df_clean = df_clean.reset_index()
 
         char_tokenized = [list(token) for sent in sentences for token in sent.split()]
-        self.char2id = build_akshara_vocabulary(char_tokenized, pad_word='<PAD>')
+        self.char2id = build_vocabulary(char_tokenized, pad_word='<PAD>')
 
         df_clean['pos'] = df_clean.apply(lambda row: get_info(row).rstrip(), axis=1)
 

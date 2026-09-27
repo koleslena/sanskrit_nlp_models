@@ -1,0 +1,4 @@
+# Окружение для работы с ноутбуками (ставится скриптом setup_env.sh)
+ipykernel
+jupyter
+openpyxl

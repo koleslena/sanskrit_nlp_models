@@ -34,14 +34,10 @@ def build_akshara_vocabulary(tokenized_texts, after_sort=True, min_count=3, pad_
 
     return chr2id
 
-def build_vocabulary(tokenized_texts, min_count=5, pad_word=None):
+def build_vocabulary(tokenized_texts, min_count=3, pad_word=None):
     akshara_counts = collections.defaultdict(int)
-    doc_n = 0
 
-    # посчитать количество документов, в которых употребляется каждое слово
-    # а также общее количество документов
     for txt in tokenized_texts:
-        doc_n += 1
         unique_text_tokens = set(txt)
         for token in unique_text_tokens:
             akshara_counts[token] += 1
