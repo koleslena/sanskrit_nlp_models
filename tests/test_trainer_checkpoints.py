@@ -90,3 +90,60 @@ def test_main_file_exists_even_if_nothing_improved(tmp_path):
     trainer.best_score = 1.0          # ни одна эпоха не улучшит метрику
     trainer.train()
     assert (tmp_path / 'm.pth').exists()
+
+
+def test_resume_checkpoint_is_written_every_epoch_and_survives_a_crash(tmp_path):
+    """Обрыв обучения: контрольная точка должна остаться и содержать состояние."""
+    trainer = _make_trainer(tmp_path, [(1.0, 0.50), (0.9, 0.90)])
+    seq = iter(_scripted([(1.0, 0.50), (0.9, 0.90)]))
+
+    def failing_val():
+        try:
+            return next(seq)
+        except StopIteration:
+            raise RuntimeError('обрыв на третьей эпохе')
+
+    trainer._val = failing_val
+    with pytest.raises(RuntimeError):
+        trainer.train(epoch_n=3)
+
+    resume = tmp_path / 'm_resume.pth'
+    assert resume.exists()
+    state = torch.load(resume, map_location='cpu', weights_only=False)
+    assert state['epoch'] == 1
+    assert state['best_score'] == pytest.approx(0.90)
+    assert 'optimizer_state_dict' in state and 'model_state_dict' in state
+
+
+def test_training_continues_from_the_checkpoint(tmp_path):
+    trainer = _make_trainer(tmp_path, [(1.0, 0.50), (0.9, 0.90)])
+    seq = iter(_scripted([(1.0, 0.50), (0.9, 0.90)]))
+
+    def failing_val():
+        try:
+            return next(seq)
+        except StopIteration:
+            raise RuntimeError('обрыв')
+
+    trainer._val = failing_val
+    with pytest.raises(RuntimeError):
+        trainer.train(epoch_n=3)
+
+    # новый процесс: продолжаем с контрольной точки
+    second = _make_trainer(tmp_path, [(0.8, 0.70)])
+    second.train(epoch_n=3, resume=True)
+
+    assert second.best_score == pytest.approx(0.90)   # лучшее значение перенеслось
+    assert not (tmp_path / 'm_resume.pth').exists()   # дошли до конца — точка убрана
+
+
+def test_checkpoint_from_another_experiment_fails_loudly(tmp_path):
+    trainer = _make_trainer(tmp_path, [(1.0, 0.5)])
+    trainer.train()
+    torch.save({'model_state_dict': {'fc.weight': torch.zeros(99, 99)},
+                'optimizer_state_dict': {}, 'epoch': 5},
+               tmp_path / 'm_resume.pth')
+
+    other = _make_trainer(tmp_path, [(1.0, 0.5)])
+    with pytest.raises(RuntimeError, match='не подходит'):
+        other.train(resume=True)

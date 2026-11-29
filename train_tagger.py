@@ -43,6 +43,8 @@ def main():
     parser.add_argument("--max_tokens_per_batch", type=int, default=20000)
     parser.add_argument("--model_name", type=str, default=None)
     parser.add_argument("--train_tuning", type=bool, default=False)
+    parser.add_argument("--resume", action="store_true",
+                        help="продолжить с контрольной точки output/{model_name}_resume.pth")
     args = parser.parse_args()
     
     device=get_device(args.device)
@@ -77,7 +79,7 @@ def main():
                         max_batches_per_epoch_val=args.max_batches_per_epoch_val,
                         lr_scheduler_ctor=lambda optim: torch.optim.lr_scheduler.ReduceLROnPlateau(optim, patience=3, factor=0.5, mode='max'))
 
-        trainer.train()
+        trainer.train(resume=args.resume)
 
         pos_tagger = POSTagger(model, datasets.char2id, datasets.unique_tags)
 

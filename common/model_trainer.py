@@ -1,5 +1,5 @@
 from os.path import join, exists
-from os import mkdir
+from os import mkdir, replace, remove
 import time
 import csv
 
@@ -226,7 +226,53 @@ class Trainer:
                                val_loss=mean_val_loss)
         
 
-    def train(self, epoch_n=None, save_after_train=True):
+    def resume_path(self):
+        """Контрольная точка обучения: модель, оптимизатор, шедулер, номер эпохи."""
+        return join(self.output_path, f'{self.output_model_name}_resume.pth')
+
+    def _save_resume_state(self, epoch, best_epoch_i, lr_scheduler):
+        if not exists(self.output_path):
+            mkdir(self.output_path)
+        state = {
+            'model_state_dict': self.model.state_dict(),
+            'optimizer_state_dict': self.optimizer.state_dict(),
+            'lr_scheduler_state_dict': lr_scheduler.state_dict() if lr_scheduler else None,
+            'epoch': epoch,
+            'best_score': self.best_score,
+            'best_epoch_i': best_epoch_i,
+            'selection_metric': self.selection_metric,
+        }
+        # пишем через временный файл: обрыв во время записи не должен
+        # испортить предыдущую контрольную точку
+        tmp = self.resume_path() + '.part'
+        torch.save(state, tmp)
+        replace(tmp, self.resume_path())
+
+    def _load_resume_state(self, lr_scheduler):
+        """Возвращает номер эпохи, с которой продолжать."""
+        path = self.resume_path()
+        if not exists(path):
+            print('Контрольной точки нет, обучение с нуля')
+            return 0, 0
+        state = torch.load(path, map_location=self.device, weights_only=False)
+        try:
+            self.model.load_state_dict(state['model_state_dict'])
+            self.optimizer.load_state_dict(state['optimizer_state_dict'])
+        except (RuntimeError, ValueError) as err:
+            raise RuntimeError(
+                f'Контрольная точка {path} не подходит к этой модели или оптимизатору: {err}\n'
+                f'Это чекпоинт другого эксперимента — переименуй или удали его, '
+                f'либо запусти обучение без --resume.') from err
+        if lr_scheduler is not None and state.get('lr_scheduler_state_dict'):
+            lr_scheduler.load_state_dict(state['lr_scheduler_state_dict'])
+        self.best_score = state.get('best_score', 0.0)
+        start_epoch = state.get('epoch', -1) + 1
+        best_epoch_i = state.get('best_epoch_i', 0)
+        print(f'Продолжаем с эпохи {start_epoch}: лучшая была {best_epoch_i}, '
+              f'{state.get("selection_metric", self.selection_metric)}={self.best_score:.4f}')
+        return start_epoch, best_epoch_i
+
+    def train(self, epoch_n=None, save_after_train=True, resume=False):
         if epoch_n is None:
             epoch_n = self.epoch_n
 
@@ -236,8 +282,17 @@ class Trainer:
             lr_scheduler = None
     
         best_epoch_i = 0
-        epoch = -1
+        start_epoch = 0
+        if resume:
+            start_epoch, best_epoch_i = self._load_resume_state(lr_scheduler)
+        epoch = start_epoch - 1
         metrics = {c: 0.0 for c in METRIC_COLUMNS}
+
+        if start_epoch >= epoch_n:
+            print(f'Контрольная точка уже на эпохе {start_epoch - 1} из {epoch_n} — '
+                  f'обучать нечего. Увеличь --epoch_n или удали '
+                  f'{self.resume_path()}, чтобы начать заново.')
+            return
 
         baseline = getattr(self.datasets, 'baseline', None)
         if baseline:
@@ -246,7 +301,7 @@ class Trainer:
                   f"(незнакомых форм {baseline['oov_share']:.2%}). Модель должна его обгонять.")
         print(f'Метрика отбора лучшей эпохи: {self.selection_metric}')
 
-        for epoch in range(epoch_n):
+        for epoch in range(start_epoch, epoch_n):
             # train
             mean_train_loss = self._train_epoch(f'train {epoch}/{epoch_n} -- loss: {{:3.4f}}')
             print('Среднее значение функции потерь на обучении', mean_train_loss)
@@ -276,6 +331,11 @@ class Trainer:
             if lr_scheduler is not None:
                 lr_scheduler.step(score)
 
+            # Контрольная точка пишется каждую эпоху, даже если метрика не
+            # улучшилась: она нужна, чтобы продолжить после обрыва, а не
+            # чтобы хранить лучшую модель
+            self._save_resume_state(epoch, best_epoch_i, lr_scheduler)
+
         if save_after_train:
             self.save_model(epoch=epoch, selection_metric=self.selection_metric, **metrics)
 
@@ -287,6 +347,11 @@ class Trainer:
             self._save_model_to_file(self.output_path, self.output_model_name,
                                      epoch=epoch, selection_metric=self.selection_metric,
                                      **metrics)
+
+        # Обучение дошло до конца — контрольная точка больше не нужна и только
+        # мешала бы следующему запуску с --resume
+        if exists(self.resume_path()):
+            remove(self.resume_path())
 
         print(f'Лучшая эпоха: {best_epoch_i}, {self.selection_metric}='
               f'{self.best_score:.4f} -> {self.output_model_name}.pth')
