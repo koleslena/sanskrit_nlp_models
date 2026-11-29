@@ -45,6 +45,7 @@ class SegmenterTrainer:
         self.save_metrics = save_metrics
         self.metrics_path = metrics_path
         self.train_tuning = train_tuning
+        self.release = None
 
         if self.save_metrics:
             if not exists(self.metrics_path):
@@ -234,7 +235,8 @@ class SegmenterTrainer:
                 best_val_loss = mean_val_loss
                 
                 if save_epoch_model:
-                    self._save_model_to(self.output_path, f'{self.output_model_name}_epoch.pth')
+                    # Лучшая модель — под основным именем, именно она публикуется
+                    self._save_model_to(self.output_path, f'{self.output_model_name}.pth')
             elif epoch - best_epoch_i > self.early_stopping_patience:
                 print('Модель не улучшилась за последние {} эпох, прекращаем обучение'.format(self.early_stopping_patience))
                 break
@@ -245,8 +247,16 @@ class SegmenterTrainer:
         if save_after_train:
             self.save_model()
 
+        # Страховка: основной файл публикуется auto_push, он должен существовать
+        if not exists(join(self.output_path, f'{self.output_model_name}.pth')):
+            print('ВНИМАНИЕ: лучшая модель не сохранялась, под основным именем '
+                  'сохранено последнее состояние')
+            self._save_model_to(self.output_path, f'{self.output_model_name}.pth')
+
     def save_model(self):
-        self._save_model_to(self.output_path, f'{self.output_model_name}.pth')
+        """Сохраняет ПОСЛЕДНЕЕ состояние в {output_model_name}_last.pth.
+        Лучшая модель лежит в {output_model_name}.pth."""
+        self._save_model_to(self.output_path, f'{self.output_model_name}_last.pth')
     
     def _save_model_to(self, path, name):
         if not exists(path):

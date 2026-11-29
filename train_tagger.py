@@ -66,7 +66,7 @@ def main():
                                                 use_boundary_features=False, use_char_cnn=True)
 
         trainer = Trainer(datasets, model,
-                        FocalLoss(gamma=2, ignore_index=INDEX_PAD), 
+                        FocalLoss(gamma=2, ignore_index=INDEX_PAD, weight=datasets.class_weights), 
                         output_model_name=model_name, 
                         device=args.device,
                         with_metrics=args.with_metrics,

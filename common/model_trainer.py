@@ -28,7 +28,8 @@ class Trainer:
                  max_batches_per_epoch_train=10000,
                  max_batches_per_epoch_val=1000,
                  optimizer_ctor=None,
-                 lr_scheduler_ctor=None):
+                 lr_scheduler_ctor=None,
+                 clip_grad_norm=1.0):
         
         self.datasets = datasets
         self.model = model
@@ -46,6 +47,8 @@ class Trainer:
         self.lr_scheduler_ctor = lr_scheduler_ctor
         self.with_metrics = with_metrics
         self.metrics_path = metrics_path
+        self.clip_grad_norm = clip_grad_norm
+        self.release = None
 
         if self.with_metrics:
             if not exists(self.metrics_path):
@@ -94,6 +97,11 @@ class Trainer:
 
             self.model.zero_grad()
             loss.backward()
+
+            # Обрезка градиентов: трёхслойная LSTM без неё склонна к взрывам,
+            # в segmenter_trainer это уже сделано
+            if self.clip_grad_norm:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip_grad_norm)
 
             self.optimizer.step()
 
@@ -159,6 +167,8 @@ class Trainer:
             lr_scheduler = None
     
         best_epoch_i = 0
+        epoch = -1
+        mean_val_loss, mean_val_f1 = float('inf'), 0.0
 
         for epoch in range(epoch_n):
             # train
@@ -176,7 +186,10 @@ class Trainer:
                 best_epoch_i = epoch
                 self.best_val_f1 = mean_val_f1
                 print('Новая лучшая модель!')
-                self._save_model_to_file(self.output_path, f'{self.output_model_name}_tmp')
+                # Лучшая модель пишется сразу под основным именем — именно этот файл
+                # уходит в релиз и в torch.hub
+                self._save_model_to_file(self.output_path, self.output_model_name,
+                                         epoch=epoch, val_f1=mean_val_f1, val_loss=mean_val_loss)
             elif epoch - best_epoch_i > self.early_stopping_patience:
                 print('Модель не улучшилась за последние {} эпох, прекращаем обучение'.format(
                     self.early_stopping_patience))
@@ -186,12 +199,28 @@ class Trainer:
                 lr_scheduler.step(mean_val_f1)
 
         if save_after_train:
-            self.save_model()
+            self.save_model(epoch=epoch, val_f1=mean_val_f1, val_loss=mean_val_loss)
 
-    def save_model(self):
-        self._save_model_to_file(self.output_path, self.output_model_name)
+        # Страховка: если ни одна эпоха не улучшила метрику, основного файла нет,
+        # а именно его публикует auto_push — сохраняем последнее состояние под ним
+        if not exists(join(self.output_path, f'{self.output_model_name}.pth')):
+            print('ВНИМАНИЕ: ни одна эпоха не улучшила метрику, под основным именем '
+                  'сохранено последнее состояние')
+            self._save_model_to_file(self.output_path, self.output_model_name,
+                                     epoch=epoch, val_f1=mean_val_f1, val_loss=mean_val_loss)
 
-    def _save_model_to_file(self, path, file):
+        print(f'Лучшая эпоха: {best_epoch_i}, val_f1={self.best_val_f1:.4f} '
+              f'-> {self.output_model_name}.pth')
+
+    def save_model(self, **meta):
+        """Сохраняет ПОСЛЕДНЕЕ состояние модели в {output_model_name}_last.pth.
+
+        Лучшая по метрике отбора модель сохраняется во время обучения
+        в {output_model_name}.pth — именно она публикуется.
+        """
+        self._save_model_to_file(self.output_path, f'{self.output_model_name}_last', **meta)
+
+    def _save_model_to_file(self, path, file, **meta):
         if not exists(path):
             mkdir(path)
 
@@ -208,12 +237,13 @@ class Trainer:
                 "use_char_cnn": self.model.use_char_cnn,
                 "cnn_channels": self.model.cnn_channels,
                 'release': self.release,
+                **meta,
             }
         }
         
         torch.save(checkpoint, join(path, f'{file}.pth'))
 
-        print(f'Лучшая модель сохранена в {path}!')    
+        print(f'Модель сохранена: {join(path, f"{file}.pth")}')    
 
     def _save_metrics(self, epoch, train_loss, val_loss, val_f1):
         with open(join(self.current_path, _log_file_name), 'a', newline='') as f:
