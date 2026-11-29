@@ -3,6 +3,7 @@ from os import mkdir
 import time
 import csv
 
+import numpy as np
 import torch
 from sklearn.metrics import f1_score
 from tqdm import tqdm
@@ -12,6 +13,55 @@ from sanskrit_tagger.pos_tagger import get_device, copy_data_to_device
 from common.pos_datasets import INDEX_PAD
 
 _log_file_name = 'training_log.csv'
+
+# Порядок колонок в training_log.csv и в метриках валидации
+METRIC_COLUMNS = ['val_loss', 'f1_macro', 'f1_macro_frequent',
+                  'token_acc', 'upos_acc', 'feats_acc_given_upos', 'sent_exact']
+
+
+def compute_metrics(labels, preds, unique_tags=None, min_support=20,
+                    sent_exact=None, val_loss=None):
+    """Набор метрик по собранным предсказаниям валидации.
+
+    f1_macro            — macro-F1 по всем встретившимся классам (шумная:
+                          у пятой части классов в валидации меньше одного примера)
+    f1_macro_frequent   — macro-F1 только по классам, у которых в эталоне
+                          не меньше min_support примеров: устойчивая версия
+    token_acc           — доля верно размеченных токенов
+    upos_acc            — доля верно угаданных частей речи
+    feats_acc_given_upos— доля полностью верных меток среди тех, где часть речи угадана
+    """
+    labels = np.asarray(labels)
+    preds = np.asarray(preds)
+    metrics = {c: 0.0 for c in METRIC_COLUMNS}
+    if val_loss is not None:
+        metrics['val_loss'] = val_loss
+    if sent_exact is not None:
+        metrics['sent_exact'] = sent_exact
+    if labels.size == 0:
+        return metrics
+
+    metrics['f1_macro'] = f1_score(labels, preds, average='macro', zero_division=0)
+
+    values, counts = np.unique(labels, return_counts=True)
+    frequent = values[counts >= min_support]
+    if frequent.size:
+        metrics['f1_macro_frequent'] = f1_score(labels, preds, average='macro',
+                                                labels=frequent, zero_division=0)
+
+    hit = labels == preds
+    metrics['token_acc'] = float(hit.mean())
+
+    if unique_tags is not None:
+        upos_of_tag = np.array([str(t).split()[0] if str(t).strip() else str(t)
+                                for t in unique_tags])
+        upos_hit = upos_of_tag[labels] == upos_of_tag[preds]
+        metrics['upos_acc'] = float(upos_hit.mean())
+        if upos_hit.any():
+            metrics['feats_acc_given_upos'] = float(hit[upos_hit].mean())
+
+    return metrics
+
 
 class Trainer:
     def __init__(self, datasets, 
@@ -29,11 +79,13 @@ class Trainer:
                  max_batches_per_epoch_val=1000,
                  optimizer_ctor=None,
                  lr_scheduler_ctor=None,
-                 clip_grad_norm=1.0):
+                 clip_grad_norm=1.0,
+                 selection_metric='f1_macro_frequent',
+                 min_support=20):
         
         self.datasets = datasets
         self.model = model
-        self.best_val_f1 = 0.0
+        self.best_score = 0.0
         self.criterion = criterion
         self.output_path = output_path
         self.output_model_name = output_model_name
@@ -49,6 +101,14 @@ class Trainer:
         self.metrics_path = metrics_path
         self.clip_grad_norm = clip_grad_norm
         self.release = None
+        # По какой метрике выбирается лучшая эпоха, работает early stopping
+        # и шагает шедулер. macro-F1 по всем 800+ классам слишком шумная:
+        # у пятой части классов в валидации меньше одного примера.
+        if selection_metric not in METRIC_COLUMNS:
+            raise ValueError(f'selection_metric должна быть одной из {METRIC_COLUMNS}, '
+                             f'получено {selection_metric!r}')
+        self.selection_metric = selection_metric
+        self.min_support = min_support
 
         if self.with_metrics:
             if not exists(self.metrics_path):
@@ -61,7 +121,7 @@ class Trainer:
             self.current_path = current_path
             with open(join(self.current_path, _log_file_name), 'a', newline='') as f:
                 writer = csv.writer(f)
-                writer.writerow(['epoch', 'train_loss', 'val_loss', 'val_f1'])
+                writer.writerow(['epoch', 'train_loss'] + METRIC_COLUMNS)
 
         if self.optimizer_ctor is None:
             self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr, weight_decay=self.l2_reg_alpha)
@@ -121,6 +181,8 @@ class Trainer:
         # Списки для сбора всех предсказаний и ответов по всей валидации
         all_preds = []
         all_labels = []
+        sent_exact_n = 0
+        sent_total_n = 0
 
         with torch.no_grad():
             for batch_i, (batch_x, batch_y) in enumerate(self.datasets.val_dataloader):
@@ -145,16 +207,23 @@ class Trainer:
                 # Получаем индексы самых вероятных классов: (Batch, Seq)
                 pred_classes = torch.argmax(pred_logits, dim=1)
                 
+                # Точное совпадение всей разметки предложения
+                row_ok = ((pred_classes == batch_y) | ~mask).all(dim=1)
+                sent_exact_n += int((row_ok & mask.any(dim=1)).sum().item())
+                sent_total_n += int(mask.any(dim=1).sum().item())
+
                 # Собираем данные (переводим в CPU и numpy)
                 all_preds.extend(pred_classes[mask].cpu().numpy())
                 all_labels.extend(batch_y[mask].cpu().numpy())
 
         # Средний лосс по всем словам
         mean_val_loss = total_val_loss / total_tokens if total_tokens > 0 else 0
-        # Считаем Macro-F1 по всем собранным данным
-        mean_val_f1 = f1_score(all_labels, all_preds, average='macro', zero_division=0)
 
-        return mean_val_loss, mean_val_f1
+        return compute_metrics(all_labels, all_preds,
+                               unique_tags=getattr(self.datasets, 'unique_tags', None),
+                               min_support=self.min_support,
+                               sent_exact=sent_exact_n / sent_total_n if sent_total_n else 0.0,
+                               val_loss=mean_val_loss)
         
 
     def train(self, epoch_n=None, save_after_train=True):
@@ -168,7 +237,14 @@ class Trainer:
     
         best_epoch_i = 0
         epoch = -1
-        mean_val_loss, mean_val_f1 = float('inf'), 0.0
+        metrics = {c: 0.0 for c in METRIC_COLUMNS}
+
+        baseline = getattr(self.datasets, 'baseline', None)
+        if baseline:
+            print(f"Словарный бейзлайн на валидации: полная метка "
+                  f"{baseline['full']:.4f}, часть речи {baseline['upos']:.4f} "
+                  f"(незнакомых форм {baseline['oov_share']:.2%}). Модель должна его обгонять.")
+        print(f'Метрика отбора лучшей эпохи: {self.selection_metric}')
 
         for epoch in range(epoch_n):
             # train
@@ -176,30 +252,32 @@ class Trainer:
             print('Среднее значение функции потерь на обучении', mean_train_loss)
 
             # valuation
-            mean_val_loss, mean_val_f1 = self._val()
-            print('Среднее значение функции потерь на валидации', mean_val_loss, mean_val_f1)
+            metrics = self._val()
+            score = metrics[self.selection_metric]
+            print('Валидация: ' + ', '.join(f'{k}={metrics[k]:.4f}' for k in METRIC_COLUMNS))
 
             if self.with_metrics:
-                self._save_metrics(epoch, mean_train_loss, mean_val_loss, mean_val_f1)
+                self._save_metrics(epoch, mean_train_loss, metrics)
 
-            if mean_val_f1 > self.best_val_f1:
+            if score > self.best_score:
                 best_epoch_i = epoch
-                self.best_val_f1 = mean_val_f1
+                self.best_score = score
                 print('Новая лучшая модель!')
                 # Лучшая модель пишется сразу под основным именем — именно этот файл
                 # уходит в релиз и в torch.hub
                 self._save_model_to_file(self.output_path, self.output_model_name,
-                                         epoch=epoch, val_f1=mean_val_f1, val_loss=mean_val_loss)
+                                         epoch=epoch, selection_metric=self.selection_metric,
+                                         **metrics)
             elif epoch - best_epoch_i > self.early_stopping_patience:
                 print('Модель не улучшилась за последние {} эпох, прекращаем обучение'.format(
                     self.early_stopping_patience))
                 break
 
             if lr_scheduler is not None:
-                lr_scheduler.step(mean_val_f1)
+                lr_scheduler.step(score)
 
         if save_after_train:
-            self.save_model(epoch=epoch, val_f1=mean_val_f1, val_loss=mean_val_loss)
+            self.save_model(epoch=epoch, selection_metric=self.selection_metric, **metrics)
 
         # Страховка: если ни одна эпоха не улучшила метрику, основного файла нет,
         # а именно его публикует auto_push — сохраняем последнее состояние под ним
@@ -207,10 +285,11 @@ class Trainer:
             print('ВНИМАНИЕ: ни одна эпоха не улучшила метрику, под основным именем '
                   'сохранено последнее состояние')
             self._save_model_to_file(self.output_path, self.output_model_name,
-                                     epoch=epoch, val_f1=mean_val_f1, val_loss=mean_val_loss)
+                                     epoch=epoch, selection_metric=self.selection_metric,
+                                     **metrics)
 
-        print(f'Лучшая эпоха: {best_epoch_i}, val_f1={self.best_val_f1:.4f} '
-              f'-> {self.output_model_name}.pth')
+        print(f'Лучшая эпоха: {best_epoch_i}, {self.selection_metric}='
+              f'{self.best_score:.4f} -> {self.output_model_name}.pth')
 
     def save_model(self, **meta):
         """Сохраняет ПОСЛЕДНЕЕ состояние модели в {output_model_name}_last.pth.
@@ -245,7 +324,7 @@ class Trainer:
 
         print(f'Модель сохранена: {join(path, f"{file}.pth")}')    
 
-    def _save_metrics(self, epoch, train_loss, val_loss, val_f1):
+    def _save_metrics(self, epoch, train_loss, metrics):
         with open(join(self.current_path, _log_file_name), 'a', newline='') as f:
             writer = csv.writer(f)
-            writer.writerow([epoch, train_loss, val_loss, val_f1])
+            writer.writerow([epoch, train_loss] + [metrics[c] for c in METRIC_COLUMNS])

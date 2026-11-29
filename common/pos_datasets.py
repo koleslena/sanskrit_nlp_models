@@ -1,7 +1,8 @@
 import os
-from os.path import join, exists
+from os.path import join, exists, dirname
+import json
 import pickle
-from os import mkdir
+from os import mkdir, makedirs
 import random
 from collections import Counter
 
@@ -87,9 +88,12 @@ class DynamicLengthGroupedSampler(Sampler):
                 # Добавляем дубликаты этого предложения
                 expanded_indices.extend([idx] * (oversample_factor - 1))
         
-        # 4. Сортируем ВСЕ индексы (включая дубликаты) по длине предложений.
-        # Это сохраняет оптимизацию паддингов! Дубликаты встанут в батчи вместе.
-        self.indices = sorted(expanded_indices, key=lambda x: self.lengths[x])
+        # 4. Сортируем по длине — так в батче оказываются предложения схожей
+        # длины и меньше паддинга. Но внутри одной длины порядок случайный:
+        # иначе все копии размноженного редкого предложения попадают в один
+        # батч, и батч вырождается в несколько одинаковых примеров.
+        self.indices = sorted(expanded_indices,
+                              key=lambda x: (self.lengths[x], random.random()))
 
     def __iter__(self):
         batch = []
@@ -120,12 +124,78 @@ def get_info(row):
         return ' '.join([row['upos']] + [tag for tag in tags.values()])
     return row['upos']
 
+
+def load_or_make_split(unique_sents, split_path=None, test_size=0.2, seed=42):
+    """Разбиение по предложениям, зафиксированное на диске.
+
+    Без файла разбиение зависит от порядка чтения файлов корпуса: другой порядок
+    файлов — другой train/val, и метрики двух запусков несравнимы.
+    """
+    unique_sents = [str(s) for s in unique_sents]
+    available = set(unique_sents)
+
+    if split_path and exists(split_path):
+        with open(split_path, encoding='utf-8') as f:
+            saved = json.load(f)
+        train_sents = [s for s in saved.get('train', []) if s in available]
+        val_sents = [s for s in saved.get('val', []) if s in available]
+        lost = (len(saved.get('train', [])) + len(saved.get('val', []))
+                - len(train_sents) - len(val_sents))
+        new = available - set(train_sents) - set(val_sents)
+        if lost or new:
+            print(f'ВНИМАНИЕ: сохранённый сплит {split_path} не совпадает с данными: '
+                  f'исчезло предложений {lost}, новых {len(new)} '
+                  f'(новые не попадут ни в train, ни в val)')
+        print(f'Сплит загружен из {split_path}: train {len(train_sents)}, val {len(val_sents)}')
+        return train_sents, val_sents
+
+    train_sents, val_sents = train_test_split(unique_sents, test_size=test_size,
+                                              random_state=seed)
+    if split_path:
+        folder = dirname(split_path)
+        if folder and not exists(folder):
+            makedirs(folder, exist_ok=True)
+        with open(split_path, 'w', encoding='utf-8') as f:
+            json.dump({'train': list(train_sents), 'val': list(val_sents)}, f)
+        print(f'Сплит сохранён в {split_path}: train {len(train_sents)}, val {len(val_sents)}')
+    return train_sents, val_sents
+
+
+def dictionary_baseline(df_train, df_val, form_col='form_slp1', tag_col='pos'):
+    """Самый частый тег словоформы из train — нижняя планка для модели.
+
+    Если сеть не обгоняет этот словарь, она не нужна.
+    """
+    empty = {'full': 0.0, 'upos': 0.0, 'oov_share': 0.0}
+    if len(df_val) == 0 or len(df_train) == 0:
+        return empty
+
+    counts = df_train.groupby([form_col, tag_col]).size().rename('n').reset_index()
+    best_tag = counts.sort_values('n').groupby(form_col)[tag_col].last().to_dict()
+    fallback = df_train[tag_col].value_counts().idxmax()
+
+    def to_upos(arr):
+        return np.array([str(t).split()[0] if str(t).strip() else str(t) for t in arr])
+
+    gold = df_val[tag_col].astype(str).values
+    forms = df_val[form_col].tolist()
+    pred = np.array([str(best_tag.get(f, fallback)) for f in forms])
+    known = np.array([f in best_tag for f in forms])
+
+    return {
+        'full': float((pred == gold).mean()),
+        'upos': float((to_upos(pred) == to_upos(gold)).mean()),
+        'oov_share': float((~known).mean()),
+    }
+
+
 class PosDataloaders():
     def __init__(self, 
                  text_files, 
                  max_tokens=800,
                  dataloader_workers_n=0,
-                 save_data=False):
+                 save_data=False,
+                 split_path='output/split.json'):
         
         files = [file for text in text_files for file in get_files_conllu(f"{TEXTS_DIR}/{text}/")]
 
@@ -149,11 +219,18 @@ class PosDataloaders():
         self.vocab_size = len(self.char2id)
         self.labels_num = len(self.unique_tags)
 
+        df_clean['sent_id'] = df_clean['sent_id'].astype(str)
         unique_sents = df_clean['sent_id'].unique()
-        train_sents, val_sents = train_test_split(unique_sents, test_size=0.2, random_state=42)
+        train_sents, val_sents = load_or_make_split(unique_sents, split_path)
 
-        df_train = df_clean[df_clean['sent_id'].isin(train_sents)]
-        df_val = df_clean[df_clean['sent_id'].isin(val_sents)]
+        df_train = df_clean[df_clean['sent_id'].isin(set(train_sents))]
+        df_val = df_clean[df_clean['sent_id'].isin(set(val_sents))]
+
+        # Нижняя планка: словарь «самый частый тег словоформы»
+        self.baseline = dictionary_baseline(df_train, df_val)
+        print(f"Словарный бейзлайн на валидации: полная метка {self.baseline['full']:.4f}, "
+              f"часть речи {self.baseline['upos']:.4f}, "
+              f"незнакомых форм {self.baseline['oov_share']:.2%}")
 
         # Считаем частоты для каждого тега, который есть в df_train
         train_counts = df_train['pos'].value_counts()
@@ -187,11 +264,15 @@ class PosDataloaders():
         val_ds = PosSanskritDataset(df_val, self.char2id, label2id)
 
         # Создаем список батчей через сэмплер
+        # При пороге 200 и факторе 50 размноженные 4% предложений занимали
+        # 71% эпохи и каждое проходило через модель 50 раз — отсюда train_loss
+        # порядка 1e-4 при val_loss 1e-2. Плюс теперь работает взвешивание
+        # классов в FocalLoss, так что агрессивный оверсэмплинг не нужен.
         train_sampler = DynamicLengthGroupedSampler(
             train_ds, 
             max_tokens=max_tokens, 
-            rare_threshold=200, 
-            oversample_factor=50
+            rare_threshold=50, 
+            oversample_factor=8
         )
         train_list_of_batches = list(train_sampler)
         random.shuffle(train_list_of_batches)

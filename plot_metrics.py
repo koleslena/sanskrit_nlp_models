@@ -27,11 +27,19 @@ def plot_training_history(csv_path, is_pos):
     ax1.grid(True, alpha=0.3)
 
     if is_pos:
-        # 3. График F1 macro
-        ax2.plot(df['epoch'], df['val_f1'], label='F1 score (macro)', color='#00b894', linewidth=2)
-        ax2.set_title('F1 Metrics', fontsize=14, fontweight='bold')
+        # 3. Метрики качества. Старые логи содержат только val_f1,
+        # новые — расширенный набор (см. METRIC_COLUMNS в model_trainer).
+        curves = [('val_f1', 'F1 macro (старый формат)', '#00b894'),
+                  ('f1_macro', 'F1 macro', '#00b894'),
+                  ('f1_macro_frequent', 'F1 macro, частые классы', '#0984e3'),
+                  ('token_acc', 'Accuracy по токенам', '#fdcb6e'),
+                  ('upos_acc', 'Accuracy по части речи', '#e17055')]
+        for column, label, color in curves:
+            if column in df.columns:
+                ax2.plot(df['epoch'], df[column], label=label, color=color, linewidth=2)
+        ax2.set_title('Quality metrics', fontsize=14, fontweight='bold')
         ax2.set_xlabel('Epoch', fontsize=12)
-        ax2.set_ylabel('F1 score', fontsize=12)
+        ax2.set_ylabel('score', fontsize=12)
         ax2.legend(loc='lower right')
         ax2.grid(True, alpha=0.3)
     else:
