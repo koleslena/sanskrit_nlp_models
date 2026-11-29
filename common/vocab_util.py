@@ -2,6 +2,9 @@ import collections
 import numpy as np
 import torch
 
+PAD_TOKEN = '<PAD>'
+UNK_TOKEN = '<UNK>'
+
 def build_akshara_vocabulary(tokenized_texts, after_sort=True, min_count=3, pad_word=None):
     akshara_counts = collections.defaultdict(int)
 
@@ -66,13 +69,14 @@ def build_vocabulary(tokenized_texts, min_count=3, pad_word=None, unk_word=None)
     return chr2id
 
 
-def pos_corpus_to_tensor(df_data, char2id, label2id, sent_count, max_sent_len, max_token_len):
+def pos_corpus_to_tensor(df_data, char2id, label2id, sent_count, max_sent_len, max_token_len,
+                         unk_id=0):
     inputs = torch.zeros((sent_count, max_sent_len, max_token_len + 5), dtype=torch.long)
     targets = torch.zeros((sent_count, max_sent_len), dtype=torch.long)
 
     for row in df_data.values:
         targets[row[0], row[1]] = label2id.get(row[3], 0)
         for char_i, char in enumerate(row[2]):
-            inputs[row[0], row[1], char_i + 1] = char2id.get(char, 0)
+            inputs[row[0], row[1], char_i + 1] = char2id.get(char, unk_id)
 
     return inputs, targets

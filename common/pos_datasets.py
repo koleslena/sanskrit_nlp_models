@@ -14,12 +14,10 @@ import numpy as np
 from sklearn.model_selection import train_test_split
 
 from common.conllu_util import get_files_conllu, read_pos_conllu_file
-from common.vocab_util import build_vocabulary
+from common.vocab_util import build_vocabulary, PAD_TOKEN, UNK_TOKEN
 from common.sanskrit_texts import TEXTS_DIR
 
 INDEX_PAD = -100
-PAD_TOKEN = '<PAD>'
-UNK_TOKEN = '<UNK>'
 
 class PosSanskritDataset(Dataset):
     def __init__(self, df_data, char2id, label2id, unk_id=0):
