@@ -34,7 +34,7 @@ def build_akshara_vocabulary(tokenized_texts, after_sort=True, min_count=3, pad_
 
     return chr2id
 
-def build_vocabulary(tokenized_texts, min_count=3, pad_word=None):
+def build_vocabulary(tokenized_texts, min_count=3, pad_word=None, unk_word=None):
     akshara_counts = collections.defaultdict(int)
 
     for txt in tokenized_texts:
@@ -51,8 +51,14 @@ def build_vocabulary(tokenized_texts, min_count=3, pad_word=None):
                                 key=lambda pair: pair[1])
 
     # добавим несуществующий символ с индексом 0 для удобства пакетной обработки
+    head = []
     if pad_word is not None:
-        sorted_akshara_counts = [(pad_word, 0)] + sorted_akshara_counts
+        head.append((pad_word, 0))
+    # отдельный индекс для символов вне словаря: без него редкий символ
+    # получал id паддинга, и слово целиком могло превратиться в пустое
+    if unk_word is not None:
+        head.append((unk_word, 0))
+    sorted_akshara_counts = head + sorted_akshara_counts
 
     # нумеруем символы
     chr2id = {word: i for i, (word, _) in enumerate(sorted_akshara_counts)}

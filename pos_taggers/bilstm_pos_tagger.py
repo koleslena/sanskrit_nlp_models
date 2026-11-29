@@ -23,6 +23,20 @@ class AttentionPooling(nn.Module):
         weighted = torch.bmm(weights.unsqueeze(1), x).squeeze(1)
         return weighted
 
+def sentence_lengths(word_mask):
+    """Длина предложения = позиция последнего реального слова + 1.
+
+    Считать количество реальных слов нельзя: pack_padded_sequence берёт ПЕРВЫЕ
+    n позиций, поэтому пустое слово в середине (например, все символы которого
+    оказались вне словаря) обрезало бы хвост предложения, и метки после дырки
+    съехали бы относительно слов.
+    """
+    batch_size, max_sent_len = word_mask.shape
+    positions = torch.arange(max_sent_len, device=word_mask.device).expand(batch_size, -1)
+    last = torch.where(word_mask, positions, torch.full_like(positions, -1)).max(dim=-1).values
+    return (last + 1).clamp(min=1).cpu()
+
+
 class BiLSTMTagger(nn.Module):
     def __init__(self, vocab_size, labels_num, embedding_size, hidden_dim, n_layers, dropout, 
                  research_version=False, use_boundary_features=False, use_char_cnn=False, cnn_channels=64):
@@ -94,8 +108,8 @@ class BiLSTMTagger(nn.Module):
         # 1. МАСКА: находим, где реально есть слова (не все нули в слове)
         # (batch_size, max_sent_len)
         word_mask = (tokens.sum(dim=-1) != 0) 
-        # Длины предложений для упаковки
-        sent_lengths = word_mask.sum(dim=-1).cpu().clamp(min=1)
+        # Длины предложений для упаковки (по последнему слову, не по количеству)
+        sent_lengths = sentence_lengths(word_mask)
 
         # --- ШАГ 1: Обработка букв ---
         tokens_flat = tokens.view(batch_size * max_sent_len, max_token_len)

@@ -18,9 +18,11 @@ from common.vocab_util import build_vocabulary
 from common.sanskrit_texts import TEXTS_DIR
 
 INDEX_PAD = -100
+PAD_TOKEN = '<PAD>'
+UNK_TOKEN = '<UNK>'
 
 class PosSanskritDataset(Dataset):
-    def __init__(self, df_data, char2id, label2id):
+    def __init__(self, df_data, char2id, label2id, unk_id=0):
         # Группируем данные по предложениям (sent_id)
         # Каждое предложение — это список списков (слова из букв)
         grouped = df_data.groupby('sent_id')
@@ -29,7 +31,7 @@ class PosSanskritDataset(Dataset):
         
         for name, group in grouped:
             # Превращаем слова в списки ID букв
-            sent_chars = [[char2id.get(c, 0) for c in form] for form in group['form_slp1']]
+            sent_chars = [[char2id.get(c, unk_id) for c in form] for form in group['form_slp1']]
             sent_labels = [label2id.get(l, 0) for l in group['pos']]
 
             # Проверяем, что в предложении есть хотя бы одно непустое слово
@@ -119,10 +121,21 @@ class DynamicLengthGroupedSampler(Sampler):
         return sum(self.lengths) // self.max_tokens
 
 def get_info(row):
-    if row['feats']:
-        tags = row['feats']
-        return ' '.join([row['upos']] + [tag for tag in tags.values()])
-    return row['upos']
+    """Метка = часть речи плюс грамматические признаки Ключ=Значение по алфавиту.
+
+    Раньше склеивались только ЗНАЧЕНИЯ и в том порядке, в каком они лежат в
+    conllu. Порядок в DCS не выдержан (у имён Case|Gender|Number, у глаголов
+    Tense|Mood|Person|Number), поэтому одна и та же грамматика попадала в
+    разные классы: 'VERB Past Ind 3 Sing' (33977 примеров) и
+    'VERB Ind Sing 3 Past' (242) — это один разбор. Таких лишних классов было
+    35 из 806, и каждый из них ещё и считался редким.
+    """
+    feats = row['feats']
+    # conllu отдаёт словарь или None, pandas может подсунуть NaN:
+    # проверяем по наличию интерфейса, а не по конкретному типу
+    if not hasattr(feats, 'items'):
+        feats = {}
+    return ' '.join([row['upos']] + [f'{k}={feats[k]}' for k in sorted(feats)])
 
 
 def load_or_make_split(unique_sents, split_path=None, test_size=0.2, seed=42):
@@ -209,7 +222,8 @@ class PosDataloaders():
         df_clean = df_clean.reset_index()
 
         char_tokenized = [list(token) for sent in sentences for token in sent.split()]
-        self.char2id = build_vocabulary(char_tokenized, pad_word='<PAD>')
+        self.char2id = build_vocabulary(char_tokenized, pad_word=PAD_TOKEN, unk_word=UNK_TOKEN)
+        self.unk_id = self.char2id[UNK_TOKEN]
 
         df_clean['pos'] = df_clean.apply(lambda row: get_info(row).rstrip(), axis=1)
 
@@ -260,8 +274,8 @@ class PosDataloaders():
         self.class_weights = torch.FloatTensor(weights)
 
         # Создаем датасеты
-        train_ds = PosSanskritDataset(df_train, self.char2id, label2id)
-        val_ds = PosSanskritDataset(df_val, self.char2id, label2id)
+        train_ds = PosSanskritDataset(df_train, self.char2id, label2id, unk_id=self.unk_id)
+        val_ds = PosSanskritDataset(df_val, self.char2id, label2id, unk_id=self.unk_id)
 
         # Создаем список батчей через сэмплер
         # При пороге 200 и факторе 50 размноженные 4% предложений занимали
