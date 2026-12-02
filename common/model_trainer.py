@@ -63,6 +63,16 @@ def compute_metrics(labels, preds, unique_tags=None, min_support=20,
     return metrics
 
 
+def plain(value):
+    """numpy-скаляр -> обычное число Python.
+
+    Метрики из sklearn и numpy приходят как numpy.float64. В чекпоинте им
+    не место: torch.load с настройками по умолчанию (weights_only=True)
+    читает только простые типы и на таком файле падает.
+    """
+    return value.item() if hasattr(value, 'item') else value
+
+
 class Trainer:
     def __init__(self, datasets, 
                  model, 
@@ -381,7 +391,7 @@ class Trainer:
                 "use_char_cnn": self.model.use_char_cnn,
                 "cnn_channels": self.model.cnn_channels,
                 'release': self.release,
-                **meta,
+                **{key: plain(value) for key, value in meta.items()},
             }
         }
         

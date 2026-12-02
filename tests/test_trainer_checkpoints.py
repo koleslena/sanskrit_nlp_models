@@ -147,3 +147,21 @@ def test_checkpoint_from_another_experiment_fails_loudly(tmp_path):
     other = _make_trainer(tmp_path, [(1.0, 0.5)])
     with pytest.raises(RuntimeError, match='не подходит'):
         other.train(resume=True)
+
+
+def test_published_checkpoint_opens_with_default_torch_load(tmp_path):
+    """Метрики приходят из sklearn как numpy.float64, а torch.load по
+    умолчанию (weights_only=True) читает только простые типы. Файл, который
+    уходит в релиз, должен открываться без особых ключей."""
+    np = pytest.importorskip("numpy")
+    trainer = _make_trainer(tmp_path, [(1.0, 0.5)])
+    metrics = _scripted([(1.0, 0.5)])[0]
+    metrics['f1_macro'] = np.float64(0.25)
+    metrics['f1_macro_frequent'] = np.float64(0.5)
+    trainer._val = lambda: metrics
+    trainer.train()
+
+    for name in ('m.pth', 'm_last.pth'):
+        ckpt = torch.load(tmp_path / name, map_location='cpu')
+        assert type(ckpt['config']['f1_macro']) is float
+        assert ckpt['config']['f1_macro'] == pytest.approx(0.25)
