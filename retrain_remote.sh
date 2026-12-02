@@ -3,15 +3,17 @@
 # морфологического классификатора: код, тексты, настройки с токеном.
 # Запускается на своей машине из корня репозитория.
 #
-#   ./retrain_remote.sh ПОРТ АДРЕС
-#   ./retrain_remote.sh 50983 154.64.230.50
+#   ./retrain_remote.sh ПОРТ АДРЕС [ПАПКА_ТЕКСТОВ]
+#   ./retrain_remote.sh 50983 154.64.230.50 ~/sanskrit_texts
 #
 # Порт и адрес — из команды ssh, которую показывает vast.ai.
 #
 # Что берётся откуда:
 #   код      — git archive ветки REF (по умолчанию та, что сейчас открыта);
 #              незакоммиченные правки не попадают;
-#   тексты   — папка SANSKRIT_TEXTS_DIR из .env, только файлы conllu;
+#   тексты   — третий аргумент, а без него SANSKRIT_TEXTS_DIR из .env.
+#              Отправляются только тексты из списка в
+#              common/sanskrit_texts.py и только файлы conllu;
 #   токен    — GITHUB_TOKEN из .env; на экран не выводится.
 #
 # Настройки (переменные окружения):
@@ -24,12 +26,13 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if [ $# -ne 2 ]; then
-    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
 fi
 PORT="$1"
 HOST="$2"
+TEXTS_ARG="${3:-}"
 case "$HOST" in *@*) ;; *) HOST="root@$HOST" ;; esac
 
 REF="${REF:-HEAD}"
@@ -47,7 +50,7 @@ env_value() {
 }
 
 TOKEN="${GITHUB_TOKEN:-$(env_value GITHUB_TOKEN)}"
-TEXTS="${SANSKRIT_TEXTS_DIR:-$(env_value SANSKRIT_TEXTS_DIR)}"
+TEXTS="${TEXTS_ARG:-${SANSKRIT_TEXTS_DIR:-$(env_value SANSKRIT_TEXTS_DIR)}}"
 TEXTS="${TEXTS/#\~/$HOME}"
 
 if [ "$PUBLISH" != "none" ] && [ -z "$TOKEN" ]; then
@@ -80,11 +83,41 @@ if [ "${SKIP_TEXTS:-0}" != "1" ]; then
         echo "нет папки с текстами: SANSKRIT_TEXTS_DIR=$TEXTS"
         exit 1
     fi
-    count="$(find "$TEXTS" -name '*.conllu' | wc -l | tr -d ' ')"
-    echo "тексты: $count файлов conllu из $TEXTS, упаковываю"
+    # Какие тексты нужны обучению: имена папок из списка в коде ветки.
+    # Проверяем здесь, до отправки: не та папка выяснится сразу, а не
+    # после того, как сотни мегабайт уедут на машину.
+    NAMES=()
+    while IFS= read -r name; do
+        NAMES+=("$name")
+    done < <(git show "$REF:common/sanskrit_texts.py" \
+             | sed -n "s/^[^=#]*= *[\"']\([A-Za-z]*\)[\"'].*/\1/p" \
+             | sort -u)
+    if [ ${#NAMES[@]} -eq 0 ]; then
+        echo "не смогла прочитать список текстов из common/sanskrit_texts.py"
+        exit 1
+    fi
+    missing=""
+    count=0
+    for name in "${NAMES[@]}"; do
+        # || true: папки может не быть, и это не повод молча выйти
+        found="$({ find "$TEXTS/$name" -maxdepth 1 -name '*.conllu' \
+                   2>/dev/null || true; } | wc -l | tr -d ' ')"
+        if [ "$found" = "0" ]; then
+            missing="$missing $name"
+        fi
+        count=$((count + found))
+    done
+    if [ -n "$missing" ]; then
+        echo "в папке $TEXTS нет текстов из списка обучения:$missing"
+        echo "Укажи нужную папку третьим аргументом:"
+        echo "    ./retrain_remote.sh $PORT ${HOST#root@} ~/sanskrit_texts"
+        exit 1
+    fi
+    echo "тексты: ${#NAMES[@]} папок, $count файлов conllu из $TEXTS," \
+         "упаковываю"
     # COPYFILE_DISABLE: без служебных файлов macOS в архиве
     COPYFILE_DISABLE=1 tar czf "$TMP/texts.tar.gz" -C "$TEXTS" \
-        --exclude='*.conllu_parsed' --exclude='.DS_Store' .
+        --exclude='*.conllu_parsed' --exclude='.DS_Store' "${NAMES[@]}"
     FILES+=("$TMP/texts.tar.gz")
 fi
 
