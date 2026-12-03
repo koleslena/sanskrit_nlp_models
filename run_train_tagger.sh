@@ -107,7 +107,11 @@ destroy_instance() {
         return 1
     fi
     "$PYTHON" -m pip install -q vastai
-    vastai destroy instance "$id" --api-key "$key"
+    # Вне входа по ssh окружение питона не включено, и команды vastai в
+    # PATH нет: она лежит рядом с самим питоном.
+    tool="$(dirname "$(command -v "$PYTHON")")/vastai"
+    [ -x "$tool" ] || tool="vastai"
+    "$tool" destroy instance "$id" --api-key "$key"
 }
 
 # --- проверки до обучения -------------------------------------------------
