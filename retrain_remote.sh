@@ -21,13 +21,15 @@
 #   EPOCHS=200         потолок эпох
 #   PUBLISH=latest     latest, release или none (см. run_train_tagger.sh)
 #   DESTROY=1          в конце удалить инстанс
+#   WAIT=1             ждать, пока карту освободит другая работа
+#   SSH_KEY=путь       ключ ssh, если без явного указания не пускает
 #   SKIP_TEXTS=1       тексты уже на машине, отправить только код
 #   REMOTE_DIR=...     куда класть на машине, по умолчанию /workspace/tagger
 set -euo pipefail
 cd "$(dirname "$0")"
 
 if [ $# -lt 2 ] || [ $# -gt 3 ]; then
-    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
 fi
 PORT="$1"
@@ -41,6 +43,10 @@ PUBLISH="${PUBLISH:-latest}"
 REMOTE_DIR="${REMOTE_DIR:-/workspace/tagger}"
 SSH="${SSH:-ssh}"
 SCP="${SCP:-scp}"
+KEY_OPTS=()
+if [ -n "${SSH_KEY:-}" ]; then
+    KEY_OPTS=(-i "${SSH_KEY/#\~/$HOME}" -o IdentitiesOnly=yes)
+fi
 
 env_value() {
     # значение ключа из .env; кавычки вокруг значения снимаются
@@ -136,15 +142,19 @@ umask 077
     echo "EPOCHS=$EPOCHS"
     echo "PUBLISH=$PUBLISH"
     echo "DESTROY=${DESTROY:-0}"
+    echo "WAIT=${WAIT:-0}"
 } > "$TMP/run.env"
 
 echo "отправляю на $HOST:$REMOTE_DIR"
-"$SSH" -p "$PORT" "$HOST" "mkdir -p '$REMOTE_DIR/incoming'"
-"$SCP" -P "$PORT" "${FILES[@]}" "$HOST:$REMOTE_DIR/incoming/"
+# ${a[@]+...}: пустой массив при set -u в старом bash на маке — ошибка
+"$SSH" ${KEY_OPTS[@]+"${KEY_OPTS[@]}"} -p "$PORT" "$HOST" \
+    "mkdir -p '$REMOTE_DIR/incoming'"
+"$SCP" ${KEY_OPTS[@]+"${KEY_OPTS[@]}"} -P "$PORT" "${FILES[@]}" \
+    "$HOST:$REMOTE_DIR/incoming/"
 
 # Модели в архиве кода — указатели Git LFS; распаковывать их нельзя:
 # при повторной отправке они затёрли бы уже обученную модель.
-"$SSH" -p "$PORT" "$HOST" "set -e
+"$SSH" ${KEY_OPTS[@]+"${KEY_OPTS[@]}"} -p "$PORT" "$HOST" "set -e
 cd '$REMOTE_DIR'
 mkdir -p code texts
 tar xzf incoming/code.tar.gz -C code --exclude='*.pth'
